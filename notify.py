@@ -93,12 +93,14 @@ def notify_ntfy(url, message, service_name=None):
             
         msg = f"[{service_name}] {message}" if service_name else message
         response = requests.post(url, data=msg.encode("utf-8"), timeout=5)
+        response.raise_for_status()
         
         try:
             from update_dyndns import log
             log(f"ntfy notification sent successfully (status: {response.status_code})", "DEBUG", "NOTIFY")
         except ImportError:
             pass
+        return True
             
     except Exception as e:
         logging.getLogger("NOTIFY").warning(human_error_message(e, "ntfy-Notification"))
@@ -107,6 +109,7 @@ def notify_ntfy(url, message, service_name=None):
             log(f"ntfy notification failed: {str(e)}", "DEBUG", "NOTIFY")
         except ImportError:
             pass
+        return False
 
 def notify_discord(webhook_url, message, service_name=None):
     """
@@ -123,12 +126,14 @@ def notify_discord(webhook_url, message, service_name=None):
         msg = f"[{service_name}] {message}" if service_name else message
         data = {"content": msg}
         response = requests.post(webhook_url, json=data, timeout=5)
+        response.raise_for_status()
         
         try:
             from update_dyndns import log
             log(f"Discord notification sent successfully (status: {response.status_code})", "DEBUG", "NOTIFY")
         except ImportError:
             pass
+        return True
             
     except Exception as e:
         logging.getLogger("NOTIFY").warning(human_error_message(e, "Discord-Notification"))
@@ -137,6 +142,7 @@ def notify_discord(webhook_url, message, service_name=None):
             log(f"Discord notification failed: {str(e)}", "DEBUG", "NOTIFY")
         except ImportError:
             pass
+        return False
 
 def notify_slack(webhook_url, message, service_name=None):
     """
@@ -153,12 +159,14 @@ def notify_slack(webhook_url, message, service_name=None):
         msg = f"[{service_name}] {message}" if service_name else message
         data = {"text": msg}
         response = requests.post(webhook_url, json=data, timeout=5)
+        response.raise_for_status()
         
         try:
             from update_dyndns import log
             log(f"Slack notification sent successfully (status: {response.status_code})", "DEBUG", "NOTIFY")
         except ImportError:
             pass
+        return True
             
     except Exception as e:
         logging.getLogger("NOTIFY").warning(human_error_message(e, "Slack-Notification"))
@@ -167,6 +175,7 @@ def notify_slack(webhook_url, message, service_name=None):
             log(f"Slack notification failed: {str(e)}", "DEBUG", "NOTIFY")
         except ImportError:
             pass
+        return False
 
 def notify_webhook(url, message, service_name=None):
     """
@@ -183,12 +192,14 @@ def notify_webhook(url, message, service_name=None):
         msg = f"[{service_name}] {message}" if service_name else message
         data = {"message": msg}
         response = requests.post(url, json=data, timeout=5)
+        response.raise_for_status()
         
         try:
             from update_dyndns import log
             log(f"Webhook notification sent successfully (status: {response.status_code})", "DEBUG", "NOTIFY")
         except ImportError:
             pass
+        return True
             
     except Exception as e:
         logging.getLogger("NOTIFY").warning(human_error_message(e, "Webhook-Notification"))
@@ -197,6 +208,7 @@ def notify_webhook(url, message, service_name=None):
             log(f"Webhook notification failed: {str(e)}", "DEBUG", "NOTIFY")
         except ImportError:
             pass
+        return False
 
 def notify_telegram(bot_token, chat_id, message, service_name=None):
     """
@@ -214,12 +226,14 @@ def notify_telegram(bot_token, chat_id, message, service_name=None):
         url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
         data = {"chat_id": chat_id, "text": msg}
         response = requests.post(url, data=data, timeout=5)
+        response.raise_for_status()
         
         try:
             from update_dyndns import log
             log(f"Telegram notification sent successfully (status: {response.status_code})", "DEBUG", "NOTIFY")
         except ImportError:
             pass
+        return True
             
     except Exception as e:
         logging.getLogger("NOTIFY").warning(human_error_message(e, "Telegram-Notification"))
@@ -228,6 +242,7 @@ def notify_telegram(bot_token, chat_id, message, service_name=None):
             log(f"Telegram notification failed: {str(e)}", "DEBUG", "NOTIFY")
         except ImportError:
             pass
+        return False
 
 def notify_email(cfg, subject, message, service_name=None):
     """
@@ -279,6 +294,7 @@ def notify_email(cfg, subject, message, service_name=None):
             log(f"Email notification sent successfully to {cfg.get('to')}", "DEBUG", "NOTIFY")
         except ImportError:
             pass
+        return True
             
     except Exception as e:
         logging.getLogger("NOTIFY").warning(human_error_message(e, "E-Mail-Notification"))
@@ -287,6 +303,7 @@ def notify_email(cfg, subject, message, service_name=None):
             log(f"Email notification failed: {str(e)}", "DEBUG", "NOTIFY")
         except ImportError:
             pass
+        return False
 
 def reset_all_cooldowns():
     """
@@ -386,9 +403,12 @@ def _process_service_notification(config, service_name, level, send_func, log_fu
         
         if can_send:
             try:
-                send_func(cfg)
-                _update_last_notification_time(service_name)
-                log_notify(service_name, True)
+                sent = send_func(cfg)
+                if sent is False:
+                    log_notify(service_name, False, "send failed")
+                else:
+                    _update_last_notification_time(service_name)
+                    log_notify(service_name, True)
             except Exception as e:
                 log_func(f"Failed to send {service_name} notification: {e}", "ERROR", "NOTIFY")
                 log_notify(service_name, False, f"send failed: {e}")

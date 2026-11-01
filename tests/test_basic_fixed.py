@@ -138,10 +138,26 @@ class TestConfigValidation(unittest.TestCase):
         }
         
         result = update_dyndns.validate_config(invalid_config)
-        # The current implementation might be more lenient, let's check what it actually returns
-        print(f"Timer validation result for 'invalid': {result}")
-        # For now, let's just test that the function doesn't crash
-        self.assertIsInstance(result, bool)
+        self.assertFalse(result)
+
+        for invalid_timer in (0, -1, True):
+            invalid_config['timer'] = invalid_timer
+            self.assertFalse(update_dyndns.validate_config(invalid_config))
+
+    @patch('update_dyndns.log')
+    def test_validate_config_accepts_type_and_cloudflare_token_alias(self, mock_log):
+        config = {
+            "timer": 300,
+            "providers": [{
+                "type": "CLOUDFLARE",
+                "name": "test-cloudflare",
+                "zone": "example.com",
+                "record_name": "home.example.com",
+                "token": "test-token"
+            }]
+        }
+
+        self.assertTrue(update_dyndns.validate_config(config))
     
     @patch('update_dyndns.log')
     def test_validate_config_missing_protocol(self, mock_log):
@@ -447,7 +463,8 @@ class TestMiscellaneous(unittest.TestCase):
                     "name": "test_provider",
                     "protocol": "dyndns2",
                     "url": "https://example.com/update",
-                    "hostname": "test.example.com"
+                    "hostname": "test.example.com",
+                    "token": "test-token"
                 }
             ]
         }
