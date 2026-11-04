@@ -281,14 +281,19 @@ def get_cloudflare_record_id(api_token, zone_id, record_name):
 
 from abc import ABC, abstractmethod
 
+def _normalize_provider_type(provider_config):
+    provider_type = provider_config.get('type') or provider_config.get('protocol') or ''
+    if not isinstance(provider_type, str):
+        return ''
+    return provider_type.strip().lower()
+
 class BaseProvider(ABC):
     """Basis-Klasse für alle DynDNS-Provider."""
     
     def __init__(self, config):
         self.config = config
         self.name = config.get('name', 'unknown')
-        # Support both 'type' and 'protocol' for backward compatibility
-        self.provider_type = config.get('type', config.get('protocol', 'unknown'))
+        self.provider_type = _normalize_provider_type(config) or 'unknown'
     
     def update_unified(self, current_ip, current_ip6):
         """Hauptupdate-Methode mit einheitlicher Logik."""
@@ -403,13 +408,21 @@ class IPV64Provider(BaseProvider):
             raise ValueError(f"Missing IPV64 config: {missing}")
         
         # Domain/host/hostname validation
-        if not any(k in self.config for k in ['domain', 'host', 'hostname']):
+        if not any(self.config.get(k) for k in ['domain', 'host', 'hostname']):
             raise ValueError("Missing IPV64 domain config: need 'domain', 'host', or 'hostname'")
     
     def perform_update(self, current_ip, current_ip6):
         """Führt IPV64-Update durch."""
         # Delegiere an bestehende Funktion für Kompatibilität
         return update_ipv64(self.config, current_ip, current_ip6)
+
+def _dyndns2_auth_method(provider_config):
+    auth_method = provider_config.get('auth_method')
+    if auth_method is not None:
+        return auth_method.lower() if isinstance(auth_method, str) else auth_method
+    if provider_config.get('username') and provider_config.get('password'):
+        return 'basic'
+    return 'token'
 
 class DynDNS2Provider(BaseProvider):
     """DynDNS2-spezifische Implementierung."""
@@ -430,10 +443,15 @@ class DynDNS2Provider(BaseProvider):
             raise ValueError("Missing DynDNS2 hostname config: need 'hostname', 'domain', or 'host'")
         
         # Auth validation
-        auth_method = self.config.get('auth_method', 'token')
-        if auth_method in ['token', 'basic', 'bearer']:
-            if not self.config.get('token') and not (self.config.get('username') and self.config.get('password')):
-                raise ValueError("Missing DynDNS2 authentication: need 'token' or 'username'+'password'")
+        auth_method = _dyndns2_auth_method(self.config)
+        if auth_method == 'basic':
+            if not (self.config.get('username') and self.config.get('password')):
+                raise ValueError("Missing DynDNS2 basic authentication: need 'username' and 'password'")
+        elif auth_method in ('token', 'bearer'):
+            if not self.config.get('token'):
+                raise ValueError(f"Missing DynDNS2 {auth_method} authentication: need 'token'")
+        else:
+            raise ValueError(f"Unsupported DynDNS2 auth_method: {auth_method}")
     
     def perform_update(self, current_ip, current_ip6):
         """Führt DynDNS2-Update durch."""
@@ -443,8 +461,7 @@ class DynDNS2Provider(BaseProvider):
 # Provider-Factory
 def create_provider(provider_config):
     """Erstellt Provider-Instanz basierend auf Typ."""
-    # Support both 'type' and 'protocol' for backward compatibility
-    provider_type = provider_config.get('type', provider_config.get('protocol', '')).lower()
+    provider_type = _normalize_provider_type(provider_config)
     
     if not provider_type:
         available_types = 'cloudflare, ipv64, dyndns2'
@@ -472,7 +489,7 @@ def update_cloudflare(provider, ip, ip6=None):
     Updates an A and optionally AAAA record at Cloudflare if the IP has changed.
     Returns "updated", "nochg" or False.
     """
-    api_token = provider['api_token']
+    api_token = provider.get('api_token') or provider.get('token')
     zone = provider['zone']
     record_name = provider['record_name']
     zone_id = get_cloudflare_zone_id(api_token, zone)
@@ -555,6 +572,8 @@ def update_ipv64(provider, ip, ip6=None):
         params['domain'] = provider['domain']
     elif 'host' in provider:
         params['host'] = provider['host']
+    elif 'hostname' in provider:
+        params['host'] = provider['hostname']
     auth = None
     headers = {}
     auth_method = provider.get('auth_method', 'token')
@@ -623,7 +642,7 @@ def update_dyndns2(provider, ip, ip6=None):
         # Authentication
         auth = None
         headers = {}
-        auth_method = provider.get("auth_method", "token")
+        auth_method = _dyndns2_auth_method(provider)
         
         if auth_method == "token" and "token" in provider:
             params["hostname"] = f"{hostname_param}"
@@ -670,6 +689,11 @@ def validate_config(config):
         if key not in config:
             log(f"Missing key '{key}' in config.yaml.", "ERROR")
             return False
+
+    timer = config.get('timer')
+    if isinstance(timer, bool) or not isinstance(timer, (int, float)) or timer <= 0:
+        log("The field 'timer' must be a positive number.", "ERROR")
+        return False
     
     # Validate logging configuration if present
     if "logging" in config:
@@ -704,24 +728,27 @@ def validate_config(config):
         log("The field 'providers' must be a list.", "ERROR")
         return False
     for idx, provider in enumerate(config["providers"]):
-        if "protocol" not in provider:
-            log(f"Missing field 'protocol' in provider #{idx+1} ({provider.get('name','?')}) in config.yaml.", "ERROR")
+        if not isinstance(provider, dict):
+            log(f"Provider #{idx+1} must be a dictionary.", "ERROR")
             return False
-        if provider["protocol"] not in allowed_protocols:
+        provider_type = _normalize_provider_type(provider)
+        if not provider_type:
+            log(f"Missing field 'protocol' or 'type' in provider #{idx+1} ({provider.get('name','?')}) in config.yaml.", "ERROR")
+            return False
+        if provider_type not in allowed_protocols:
             log(
-                f"Invalid field 'protocol' ('{provider['protocol']}') in provider #{idx+1} ({provider.get('name','?')}) in config.yaml. "
+                f"Invalid provider type ('{provider_type}') in provider #{idx+1} ({provider.get('name','?')}) in config.yaml. "
                 f"Allowed: {', '.join(allowed_protocols)}.",
                 "ERROR"
             )
             return False
-        if "url" not in provider and provider["protocol"] not in ("cloudflare", "ipv64"):
-            log(f"Missing field 'url' in provider #{idx+1} ({provider.get('name','?')}) in config.yaml.", "ERROR")
+        normalized_provider = dict(provider)
+        normalized_provider['protocol'] = provider_type
+        try:
+            create_provider(normalized_provider)
+        except (TypeError, ValueError) as e:
+            log(f"Invalid configuration for provider #{idx+1} ({provider.get('name','?')}): {e}", "ERROR")
             return False
-        if provider["protocol"] == "cloudflare":
-            for field in ("zone", "api_token", "record_name"):
-                if field not in provider:
-                    log(f"Missing field '{field}' in Cloudflare provider #{idx+1} ({provider.get('name','?')}) in config.yaml.", "ERROR")
-                    return False
     return True
 
 def _ip_cache_file(ip_version):
@@ -749,7 +776,7 @@ def update_provider(provider, ip, ip6=None, log_success_if_nochg=True, old_ip=No
     """
     try:
         provider_name = provider.get("name", "PROVIDER")
-        protocol = provider.get("protocol", provider.get("type", "unknown"))
+        protocol = _normalize_provider_type(provider)
         
         # Try unified provider architecture first
         if protocol in ['cloudflare', 'ipv64', 'dyndns2']:
@@ -1126,6 +1153,26 @@ def get_current_ipv6_resilient(config):
     resolver = IPResolver(config)
     return resolver.get_ip_with_fallback('ipv6')
 
+def get_configured_ips(config, use_fallback=False):
+    """Resolve configured addresses and use service fallbacks when configured."""
+    has_ipv4_services = bool(config.get('ip_service') or config.get('ip_services'))
+    if has_ipv4_services or use_fallback:
+        current_ip = get_current_ip_resilient(config)
+    elif config.get('interface'):
+        current_ip = get_interface_ipv4(config['interface'])
+    else:
+        current_ip = None
+
+    has_ipv6_services = bool(config.get('ip6_service') or config.get('ip6_services'))
+    if has_ipv6_services:
+        current_ip6 = get_current_ipv6_resilient(config)
+    elif config.get('interface6'):
+        current_ip6 = get_interface_ipv6(config['interface6'])
+    else:
+        current_ip6 = None
+
+    return current_ip, current_ip6
+
 def handle_no_ip_available(consecutive_failures, config):
     """
     Behandelt den Fall, dass keine IP ermittelt werden konnte
@@ -1259,19 +1306,7 @@ def main():
     elif ip6_interface:
         log(f"Using interface to determine IPv6: {ip6_interface}", section="MAIN")
     
-    # Get IPv4 address
-    test_ip = None
-    if ip_service:
-        test_ip = get_public_ip(ip_service)
-    elif ip_interface:
-        test_ip = get_interface_ipv4(ip_interface)
-        
-    # Get IPv6 address
-    test_ip6 = None
-    if ip6_service:
-        test_ip6 = get_public_ipv6(ip6_service)
-    elif ip6_interface:
-        test_ip6 = get_interface_ipv6(ip6_interface)
+    test_ip, test_ip6 = get_configured_ips(config)
     
     # Validate IPs and send notifications for invalid IPs
     if test_ip is not None and not validate_ipv4(test_ip):
@@ -1380,35 +1415,8 @@ def main():
             providers = config['providers']
             last_config_mtime = current_mtime
             
-            # Get current IPs using updated configuration with resilient handling
-            current_ip = None
-            if ip_service:
-                try:
-                    current_ip = get_public_ip(ip_service)
-                except Exception as e:
-                    log(f"❌ IP-Service Fehler nach Config-Reload: {e}", "ERROR", "NETWORK")
-                    current_ip = get_current_ip_resilient(config)
-            elif ip_interface:
-                try:
-                    current_ip = get_interface_ipv4(ip_interface)
-                except Exception as e:
-                    log(f"❌ Interface Fehler nach Config-Reload: {e}", "ERROR", "NETWORK")
-                    current_ip = get_current_ip_resilient(config)
-            else:
-                # Kein Service/Interface konfiguriert - verwende resiliente Methode
-                current_ip = get_current_ip_resilient(config)
-                
-            current_ip6 = None
-            if config.get('ip6_service') or config.get('ip6_services'):
-                try:
-                    current_ip6 = get_current_ipv6_resilient(config)
-                except Exception as e:
-                    log(f"IPv6 Resilient Service Fehler nach Config-Reload: {e}", "WARNING", "NETWORK")
-            elif ip6_interface:
-                try:
-                    current_ip6 = get_interface_ipv6(ip6_interface)
-                except Exception as e:
-                    log(f"IPv6 Interface Fehler nach Config-Reload: {e}", "WARNING", "NETWORK")
+            use_fallback = not (config.get('ip_service') or config.get('ip_services') or config.get('interface'))
+            current_ip, current_ip6 = get_configured_ips(config, use_fallback=use_fallback)
             if current_ip:
                 log(f"Current public IP: {current_ip}", "TRACE", section="MAIN")
             if current_ip6:
@@ -1435,12 +1443,7 @@ def main():
         if elapsed >= timer:
             if resilient_mode or state.resilient_mode:
                 # Verwende resiliente IP-Ermittlung
-                current_ip = get_current_ip_resilient(config)
-                
-                # IPv6 resilient 
-                current_ip6 = None
-                if config.get('ip6_service') or config.get('ip6_services') or config.get('interface6'):
-                    current_ip6 = get_current_ipv6_resilient(config)
+                current_ip, current_ip6 = get_configured_ips(config, use_fallback=True)
                         
                 if not current_ip and not current_ip6:
                     # Keine IP verfügbar - resiliente Behandlung
@@ -1472,32 +1475,7 @@ def main():
                     timer = config.get('timer', 300)
             else:
                 # Normale IP-Ermittlung
-                current_ip = None
-                if ip_service:
-                    try:
-                        current_ip = get_public_ip(ip_service)
-                    except Exception as e:
-                        log(f"❌ IP-Service Fehler: {e}", "ERROR", "NETWORK")
-                        # Versuche resiliente IP-Ermittlung, aber aktiviere resilient_mode noch nicht
-                        current_ip = get_current_ip_resilient(config)
-                elif ip_interface:
-                    try:
-                        current_ip = get_interface_ipv4(ip_interface)
-                    except Exception as e:
-                        log(f"❌ Interface Fehler: {e}", "ERROR", "NETWORK")
-                        current_ip = None
-                        
-                current_ip6 = None
-                if config.get('ip6_service') or config.get('ip6_services'):
-                    try:
-                        current_ip6 = get_current_ipv6_resilient(config)
-                    except Exception as e:
-                        log(f"IPv6 Resilient Service Fehler: {e}", "WARNING", "NETWORK")
-                elif ip6_interface:
-                    try:
-                        current_ip6 = get_interface_ipv6(ip6_interface)
-                    except Exception as e:
-                        log(f"IPv6 Interface Fehler: {e}", "WARNING", "NETWORK")
+                current_ip, current_ip6 = get_configured_ips(config)
                 
                 # Fallback zu resilient mode wenn keine IP ermittelt werden konnte
                 if not current_ip and not current_ip6:

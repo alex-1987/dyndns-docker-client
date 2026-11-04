@@ -18,6 +18,19 @@ import notify
 
 # Tests for IP-related functions
 class TestIPFunctions:
+    @patch('update_dyndns.get_public_ip', side_effect=[None, "203.0.113.42"])
+    @patch('update_dyndns.log')
+    def test_configured_ip_uses_fallback_services(self, mock_log, mock_get_public_ip):
+        config = {
+            "ip_services": ["https://primary.example/ip", "https://backup.example/ip"]
+        }
+
+        current_ip, current_ip6 = update_dyndns.get_configured_ips(config)
+
+        assert current_ip == "203.0.113.42"
+        assert current_ip6 is None
+        assert mock_get_public_ip.call_count == 2
+
     @patch('requests.get')
     def test_get_public_ip(self, mock_get):
         # Setup mock
@@ -152,12 +165,39 @@ class TestNotifications:
         service_name = "TestService"
         
         with patch('notify.logging.getLogger'):
-            notify.notify_discord(webhook_url, message, service_name)
+            assert notify.notify_discord(webhook_url, message, service_name) is True
             
             # Verify Discord webhook was called with right data
             args, kwargs = mock_post.call_args
             assert args[0] == webhook_url
             assert kwargs.get("json", {}).get("content") == "[TestService] Test message"
+
+    @patch('requests.post')
+    def test_notify_discord_http_error_returns_false(self, mock_post):
+        response = MagicMock()
+        response.raise_for_status.side_effect = requests.exceptions.HTTPError("HTTP 500")
+        mock_post.return_value = response
+
+        with patch('notify.logging.getLogger'), patch('update_dyndns.log'):
+            assert notify.notify_discord("https://example.com/webhook", "message") is False
+
+    def test_failed_notification_does_not_start_cooldown(self):
+        config = {
+            "discord": {
+                "enabled": True,
+                "webhook_url": "https://example.com/webhook",
+                "notify_on": ["ERROR"],
+                "cooldown": 10
+            }
+        }
+
+        with patch('notify.notify_discord', return_value=False), \
+             patch('notify._can_send_notification', return_value=True), \
+             patch('notify._update_last_notification_time') as update_cooldown, \
+             patch('update_dyndns.log'):
+            notify.send_notifications(config, "ERROR", "delivery failed")
+
+        update_cooldown.assert_not_called()
     
     @patch('smtplib.SMTP')
     def test_notify_email(self, mock_smtp):
@@ -260,7 +300,8 @@ class TestTraceLevel:
                     "name": "test_provider",
                     "protocol": "dyndns2",
                     "url": "https://example.com/update",
-                    "hostname": "test.example.com"
+                    "hostname": "test.example.com",
+                    "token": "test-token"
                 }
             ]
         }
@@ -350,6 +391,34 @@ class TestInterfaceFunctions:
 
 # Tests for provider-specific updates
 class TestProviderUpdates:
+    def test_update_cloudflare_accepts_token_alias(self):
+        provider = {
+            "token": "compat-token",
+            "zone": "example.com",
+            "record_name": "home.example.com"
+        }
+
+        with patch('update_dyndns.get_cloudflare_zone_id', return_value="zone-id") as get_zone_id, \
+             patch('update_dyndns.log'):
+            result = update_dyndns.update_cloudflare(provider, None)
+
+        assert result == "nochg"
+        get_zone_id.assert_called_once_with("compat-token", "example.com")
+
+    def test_update_provider_accepts_normalized_type_field(self):
+        provider = {
+            "type": "CLOUDFLARE",
+            "name": "test-cloudflare",
+            "token": "compat-token",
+            "zone": "example.com",
+            "record_name": "home.example.com"
+        }
+
+        with patch('update_dyndns.update_cloudflare', return_value="updated"), \
+             patch('update_dyndns.send_notifications'), \
+             patch.object(update_dyndns.state, 'config', None):
+            assert update_dyndns.update_provider(provider, "203.0.113.42") is True
+
     @patch('requests.get')
     def test_update_cloudflare_success(self, mock_get):
         # Test successful Cloudflare update
@@ -400,6 +469,21 @@ class TestProviderUpdates:
         with patch('update_dyndns.log'):
             result = update_dyndns.update_ipv64(provider, "192.168.1.1")
             assert result == "updated"
+
+    @patch('requests.get')
+    def test_update_ipv64_hostname_alias_is_sent(self, mock_get):
+        mock_response = MagicMock()
+        mock_response.text = "good"
+        mock_get.return_value = mock_response
+        provider = {
+            "token": "test-token",
+            "hostname": "home.ipv64.net"
+        }
+
+        with patch('update_dyndns.log'):
+            assert update_dyndns.update_ipv64(provider, "203.0.113.42") == "updated"
+
+        assert mock_get.call_args.kwargs["params"]["host"] == "home.ipv64.net"
 
 # Tests for error handling
 class TestErrorHandling:
@@ -510,6 +594,23 @@ class TestAuthenticationMethods:
             # Verify token was passed in params
             args, kwargs = mock_get.call_args
             assert kwargs.get("params", {}).get("token") == "test-token"
+
+    @patch('requests.get')
+    def test_dyndns2_infers_basic_auth_from_credentials(self, mock_get):
+        mock_response = MagicMock()
+        mock_response.text = "good"
+        mock_get.return_value = mock_response
+        provider = {
+            "url": "https://dyn.example/update",
+            "username": "noip-user",
+            "password": "noip-password",
+            "hostname": "home.example.net"
+        }
+
+        with patch('update_dyndns.log'):
+            assert update_dyndns.update_dyndns2(provider, "203.0.113.42") == "updated"
+
+        assert mock_get.call_args.kwargs["auth"] == ("noip-user", "noip-password")
     
     @patch('requests.get')
     def test_dyndns2_bearer_auth(self, mock_get):
