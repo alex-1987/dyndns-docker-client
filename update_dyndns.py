@@ -251,14 +251,39 @@ def get_public_ipv6(ip_service="https://api64.ipify.org"):
         log(f"Error fetching public IPv6: {e}", "ERROR")
         return None
 
+HTTP_TIMEOUT = 10  # seconds for all provider API calls
+
+def _redact(text, secrets):
+    """
+    Replaces every non-empty secret in text with '***'.
+    Used so API tokens and passwords never end up in logs or notifications
+    (e.g. requests exception messages contain the full URL incl. query string).
+    """
+    text = str(text)
+    for secret in secrets:
+        if secret and isinstance(secret, str):
+            text = text.replace(secret, "***")
+    return text
+
+def _provider_secrets(provider_config):
+    """Returns all secret values of a provider config."""
+    return [provider_config.get(k) for k in ("token", "api_token", "password")]
+
+def _cloudflare_json(resp, what):
+    """Parses a Cloudflare response as JSON; raises a readable error otherwise."""
+    try:
+        return resp.json()
+    except ValueError:
+        raise Exception(f"Cloudflare {what}: invalid response (HTTP {resp.status_code}): {resp.text[:200]}")
+
 def get_cloudflare_zone_id(api_token, zone_name):
     """
     Retrieves the zone ID for a Cloudflare zone by name.
     """
     url = f"https://api.cloudflare.com/client/v4/zones?name={zone_name}"
     headers = {"Authorization": f"Bearer {api_token}"}
-    resp = requests.get(url, headers=headers)
-    data = resp.json()
+    resp = requests.get(url, headers=headers, timeout=HTTP_TIMEOUT)
+    data = _cloudflare_json(resp, "zone lookup")
     if data.get("success") and data["result"]:
         return data["result"][0]["id"]
     raise Exception(f"Zone ID for {zone_name} not found: {data}")
@@ -269,8 +294,8 @@ def get_cloudflare_record_id(api_token, zone_id, record_name):
     """
     url = f"https://api.cloudflare.com/client/v4/zones/{zone_id}/dns_records?name={record_name}"
     headers = {"Authorization": f"Bearer {api_token}"}
-    resp = requests.get(url, headers=headers)
-    data = resp.json()
+    resp = requests.get(url, headers=headers, timeout=HTTP_TIMEOUT)
+    data = _cloudflare_json(resp, "record lookup")
     if data.get("success") and data["result"]:
         return data["result"][0]["id"]
     raise Exception(f"DNS record ID for {record_name} not found: {data}")
@@ -312,13 +337,18 @@ class BaseProvider(ABC):
                 log(f"Provider '{self.name}' updated successfully.", "INFO", self.provider_type.upper())
             elif result == "nochg":
                 log(f"Provider '{self.name}' - no change needed.", "TRACE", self.provider_type.upper())
+            else:
+                self.send_error_notification("update was not accepted by the provider (see log for details)")
+                log(f"Provider '{self.name}' update failed.", "ERROR", self.provider_type.upper())
+                return False
             
             return result
             
         except Exception as e:
-            log(f"BaseProvider: Exception in unified update for {self.name}: {str(e)}", "DEBUG", "PROVIDER")
-            self.send_error_notification(str(e))
-            log(f"Provider '{self.name}' update failed: {str(e)}", "ERROR", self.provider_type.upper())
+            error = _redact(e, _provider_secrets(self.config))
+            log(f"BaseProvider: Exception in unified update for {self.name}: {error}", "DEBUG", "PROVIDER")
+            self.send_error_notification(error)
+            log(f"Provider '{self.name}' update failed: {error}", "ERROR", self.provider_type.upper())
             return False
     
     @abstractmethod
@@ -500,12 +530,13 @@ def update_cloudflare(provider, ip, ip6=None):
 
     updated = False
     nochg = True
+    failed = False
 
     # --- IPv4 (A-Record) ---
     if ip:
         url_a = f"https://api.cloudflare.com/client/v4/zones/{zone_id}/dns_records?name={record_name}&type=A"
-        resp_a = requests.get(url_a, headers=headers)
-        data_a = resp_a.json()
+        resp_a = requests.get(url_a, headers=headers, timeout=HTTP_TIMEOUT)
+        data_a = _cloudflare_json(resp_a, "GET A record")
         log(f"Cloudflare GET A response: {data_a}", "DEBUG", section="CLOUDFLARE")
         if data_a.get("success") and data_a["result"]:
             record_a = data_a["result"][0]
@@ -518,20 +549,23 @@ def update_cloudflare(provider, ip, ip6=None):
                     "name": record_name,
                     "content": ip
                 }
-                resp_patch = requests.patch(url_patch, json=data_patch, headers=headers)
+                resp_patch = requests.patch(url_patch, json=data_patch, headers=headers, timeout=HTTP_TIMEOUT)
                 log(f"Cloudflare PATCH A response: {resp_patch.text}", "DEBUG", section="CLOUDFLARE")
                 if resp_patch.ok:
                     updated = True
                     nochg = False
+                else:
+                    log(f"Cloudflare PATCH A failed (HTTP {resp_patch.status_code}): {resp_patch.text}", "ERROR", section="CLOUDFLARE")
+                    failed = True
         else:
             log(f"A record {record_name} not found or error: {data_a}", "ERROR", section="CLOUDFLARE")
-            nochg = False
+            failed = True
 
     # --- IPv6 (AAAA-Record) ---
     if ip6:
         url_aaaa = f"https://api.cloudflare.com/client/v4/zones/{zone_id}/dns_records?name={record_name}&type=AAAA"
-        resp_aaaa = requests.get(url_aaaa, headers=headers)
-        data_aaaa = resp_aaaa.json()
+        resp_aaaa = requests.get(url_aaaa, headers=headers, timeout=HTTP_TIMEOUT)
+        data_aaaa = _cloudflare_json(resp_aaaa, "GET AAAA record")
         log(f"Cloudflare GET AAAA response: {data_aaaa}", "DEBUG", section="CLOUDFLARE")
         if data_aaaa.get("success") and data_aaaa["result"]:
             record_aaaa = data_aaaa["result"][0]
@@ -544,15 +578,20 @@ def update_cloudflare(provider, ip, ip6=None):
                     "name": record_name,
                     "content": ip6
                 }
-                resp_patch = requests.patch(url_patch, json=data_patch, headers=headers)
-                log(f"Cloudflare PATCH AAAA response: {resp_patch.text}", section="CLOUDFLARE")
+                resp_patch = requests.patch(url_patch, json=data_patch, headers=headers, timeout=HTTP_TIMEOUT)
+                log(f"Cloudflare PATCH AAAA response: {resp_patch.text}", "DEBUG", section="CLOUDFLARE")
                 if resp_patch.ok:
                     updated = True
                     nochg = False
+                else:
+                    log(f"Cloudflare PATCH AAAA failed (HTTP {resp_patch.status_code}): {resp_patch.text}", "ERROR", section="CLOUDFLARE")
+                    failed = True
         else:
             log(f"AAAA record {record_name} not found or error: {data_aaaa}", "ERROR", section="CLOUDFLARE")
-            nochg = False
+            failed = True
 
+    if failed:
+        return False
     if updated:
         return "updated"
     if nochg:
@@ -588,7 +627,7 @@ def update_ipv64(provider, ip, ip6=None):
         params['ip'] = ip
     if ip6:
         params['ip6'] = ip6
-    response = requests.get(url, params=params, auth=auth, headers=headers)
+    response = requests.get(url, params=params, auth=auth, headers=headers, timeout=HTTP_TIMEOUT)
     log(f"ipv64 response: {response.text}", section="IPV64")
     resp_text = response.text.lower().strip()
     if "overcommited" in resp_text or response.status_code == 403:
@@ -656,7 +695,7 @@ def update_dyndns2(provider, ip, ip6=None):
             return None
             
         # Make the request
-        response = requests.get(url, params=params, auth=auth, headers=headers, timeout=10)
+        response = requests.get(url, params=params, auth=auth, headers=headers, timeout=HTTP_TIMEOUT)
         response_text = response.text.strip()
         
         # Log the response for debugging
@@ -674,7 +713,7 @@ def update_dyndns2(provider, ip, ip6=None):
             return None
             
     except Exception as e:
-        log(f"Error in DynDNS2 update: {e}", "ERROR", section="DYNDNS2")
+        log(f"Error in DynDNS2 update: {_redact(e, _provider_secrets(provider))}", "ERROR", section="DYNDNS2")
         return None
 
 def validate_config(config):
@@ -682,9 +721,13 @@ def validate_config(config):
     Checks config.yaml for required fields and prints errors with line numbers.
     Returns True if everything is fine, otherwise False.
     """
+    if not isinstance(config, dict):
+        log("config.yaml is empty or not a valid YAML mapping.", "ERROR")
+        return False
+
     required_top = ["timer", "providers"]
     allowed_protocols = ("cloudflare", "ipv64", "dyndns2")
-    
+
     for key in required_top:
         if key not in config:
             log(f"Missing key '{key}' in config.yaml.", "ERROR")
@@ -793,7 +836,7 @@ def update_provider(provider, ip, ip6=None, log_success_if_nochg=True, old_ip=No
                     return False
                     
             except Exception as e:
-                log(f"Unified provider failed, falling back to legacy: {str(e)}", "DEBUG", "PROVIDER")
+                log(f"Unified provider failed, falling back to legacy: {_redact(e, _provider_secrets(provider))}", "DEBUG", "PROVIDER")
                 # Continue to legacy implementation below
         
         # Legacy implementation (kept for backward compatibility)
@@ -886,7 +929,7 @@ def update_provider(provider, ip, ip6=None, log_success_if_nochg=True, old_ip=No
             return result == "updated" or (log_success_if_nochg and result == "nochg")
     except Exception as e:
         provider_name = provider.get("name", "PROVIDER")
-        error_msg = f"Update for provider '{provider_name}' failed: {e}"
+        error_msg = f"Update for provider '{provider_name}' failed: {_redact(e, _provider_secrets(provider))}"
         log(error_msg, "ERROR", section=provider_name.upper())
         
         # Check if notify is configured before using it
@@ -1209,6 +1252,23 @@ def handle_no_ip_available(consecutive_failures, config):
     
     return consecutive_failures, wait_time
 
+def load_config_file(config_path):
+    """
+    Loads and validates config.yaml.
+    Returns the config dict, or None if the file is missing, empty,
+    not valid YAML or fails validation (errors are logged).
+    """
+    try:
+        with open(config_path, 'r') as f:
+            new_config = yaml.safe_load(f)
+    except Exception as e:
+        log(f"Error loading config.yaml: {e}\nPlease check the file and refer to config.example.yaml.", "ERROR")
+        return None
+    if not validate_config(new_config):
+        log("Configuration in config.yaml is invalid.", "ERROR")
+        return None
+    return new_config
+
 def main():
     global config, log_level, console_level
     
@@ -1381,19 +1441,22 @@ def main():
         elapsed += check_interval
 
         # Check if config has changed
-        current_mtime = os.path.getmtime(config_path)
+        try:
+            current_mtime = os.path.getmtime(config_path)
+        except OSError:
+            # File temporarily missing (e.g. editor rename-on-save) - check again next tick
+            continue
         if current_mtime != last_config_mtime:
             log("Change in config.yaml detected. Reloading configuration and starting a new run.", section="MAIN")
-            with open(config_path, 'r') as f:
-                try:
-                    config = yaml.safe_load(f)
-                    state.config = config  # Update state
-                except Exception as e:
-                    log(f"Error loading config.yaml after change: {e}\nPlease check the file and refer to config.example.yaml.", "ERROR")
-                    continue
-            if not validate_config(config):
-                log("Configuration invalid after change. Waiting for next change...", "ERROR")
+            # Mark this version as seen, so a broken file is reported once and not every tick.
+            # Fixing the file changes the mtime again and triggers a new reload.
+            last_config_mtime = current_mtime
+            new_config = load_config_file(config_path)
+            if new_config is None:
+                log("Keeping previous configuration until config.yaml is fixed.", "ERROR", section="MAIN")
                 continue
+            config = new_config
+            state.config = config  # Update state
             
             # Reload logging configuration
             new_loglevel = config.get("loglevel", "INFO")
@@ -1522,7 +1585,7 @@ def main():
                                 failed_providers.append(provider)
                                 state.add_failed_provider(provider.get('name', 'unknown'))
                         except Exception as e:
-                            log(f"Provider update failed: {provider.get('name')} - {e}", "ERROR", "PROVIDER")
+                            log(f"Provider update failed: {provider.get('name')} - {_redact(e, _provider_secrets(provider))}", "ERROR", "PROVIDER")
                             failed_providers.append(provider)
                             state.add_failed_provider(provider.get('name', 'unknown'))
                             
