@@ -109,3 +109,85 @@ def test_script_mode_does_not_import_module_twice():
                             cwd=update_dyndns.__file__.rsplit("/", 1)[0])
     assert result.returncode == 0, result.stderr
     assert result.stdout.count("DYNDNS CLIENT STARTUP") == 1
+
+
+def test_notification_carries_provider_name_not_service_name():
+    """The message prefix must be the provider ("[duckdns] ..."), not the notify service."""
+    import notify
+    sent = []
+    with patch.object(notify, "notify_discord", side_effect=lambda url, msg, name=None: sent.append(name) or True), \
+         patch.object(notify, "_can_send_notification", return_value=True), \
+         patch.object(notify, "_update_last_notification_time"), \
+         patch("update_dyndns.log"):
+        notify.send_notifications(
+            {"discord": {"enabled": True, "webhook_url": "x", "notify_on": ["ERROR"]}},
+            "ERROR", "fail", service_name="duckdns")
+    assert sent == ["duckdns"]
+
+
+def test_skip_update_on_startup_does_not_crash_main_loop():
+    """With skip_update_on_startup and an unchanged IP the first timer run used to
+    raise UnboundLocalError for 'failed_providers'."""
+    cfg = {"timer": 2, "skip_update_on_startup": True, "ip_service": "x",
+           "providers": [{"name": "p", "protocol": "dyndns2", "url": "https://x",
+                          "token": "t", "hostname": "h"}]}
+
+    class Stop(Exception):
+        pass
+
+    ticks = []
+
+    def fake_sleep(_):
+        ticks.append(1)
+        if len(ticks) > 3:
+            raise Stop()
+
+    with patch("os.path.exists", return_value=True), patch("builtins.open"), \
+         patch("yaml.safe_load", return_value=cfg), patch("os.path.getmtime", return_value=1), \
+         patch.object(update_dyndns, "get_configured_ips", return_value=("1.2.3.4", None)), \
+         patch.object(update_dyndns, "load_last_ip", side_effect=lambda v: "1.2.3.4" if v == "v4" else None), \
+         patch.object(update_dyndns, "save_last_ip"), \
+         patch.object(update_dyndns, "update_provider", return_value=True), \
+         patch.object(update_dyndns, "log"), \
+         patch("time.sleep", fake_sleep):
+        with pytest.raises(Stop):
+            update_dyndns.main()
+
+
+class TestErrorCooldown:
+    """Repeated ERROR notifications of one provider are limited by error_cooldown (default 30 min)."""
+
+    def _send(self, notify, cfg, level, provider):
+        sent = []
+        with patch.object(notify, "notify_discord",
+                          side_effect=lambda url, msg, name=None: sent.append(name) or True), \
+             patch("update_dyndns.log"):
+            notify.send_notifications({"discord": cfg}, level, "msg", service_name=provider)
+        return sent
+
+    @pytest.fixture
+    def notify_tmp(self, tmp_path, monkeypatch):
+        import notify
+        monkeypatch.setattr(notify, "_cooldown_file", lambda s: str(tmp_path / f"notify_cooldown_{s}.txt"))
+        return notify
+
+    CFG = {"enabled": True, "webhook_url": "x", "notify_on": ["ERROR", "UPDATE"]}
+
+    def test_same_error_is_sent_once(self, notify_tmp):
+        assert self._send(notify_tmp, self.CFG, "ERROR", "duckdns") == ["duckdns"]
+        assert self._send(notify_tmp, self.CFG, "ERROR", "duckdns") == []
+
+    def test_other_provider_and_updates_still_sent(self, notify_tmp):
+        self._send(notify_tmp, self.CFG, "ERROR", "duckdns")
+        assert self._send(notify_tmp, self.CFG, "ERROR", "cloudflare") == ["cloudflare"]
+        assert self._send(notify_tmp, self.CFG, "UPDATE", "duckdns") == ["duckdns"]
+
+    def test_error_cooldown_zero_sends_every_error(self, notify_tmp):
+        cfg = dict(self.CFG, error_cooldown=0)
+        assert self._send(notify_tmp, cfg, "ERROR", "duckdns") == ["duckdns"]
+        assert self._send(notify_tmp, cfg, "ERROR", "duckdns") == ["duckdns"]
+
+    def test_reset_on_start_clears_error_cooldown(self, notify_tmp):
+        self._send(notify_tmp, self.CFG, "ERROR", "duckdns")
+        notify_tmp.reset_all_cooldowns()
+        assert self._send(notify_tmp, self.CFG, "ERROR", "duckdns") == ["duckdns"]

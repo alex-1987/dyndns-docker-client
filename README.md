@@ -222,6 +222,11 @@ You can set an individual cooldown (in minutes) for **each notification service*
 After a notification, the respective service will wait the specified time before sending another message.  
 If no value or `0` is set, there is **no cooldown** for that service.
 
+**Repeated errors:** independently of `cooldown`, an error of the same provider is sent at most
+once every `error_cooldown` minutes per service (default: **30**). This prevents a provider that
+keeps failing from sending a message on every run. Errors of other providers and update
+notifications are not affected. Set `error_cooldown: 0` to receive every error.
+
 ```yaml
 # Global notification configuration (used by all providers unless overridden)
 notify:
