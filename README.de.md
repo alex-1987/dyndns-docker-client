@@ -1,5 +1,7 @@
 # DynDNS Docker Client
 
+> **Hinweis:** Dieser Client wird gerade in Rust neu geschrieben (kleineres Image, Web-Oberfläche): [dyndns-rs](https://github.com/alex-1987/dyndns-rs). Diese Python-Version wird weiter mit Fehlerbehebungen versorgt, bis v2 fertig ist.
+
 > :gb: For the English documentation see [README.md](README.md)
 
 ---
