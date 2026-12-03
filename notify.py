@@ -236,10 +236,12 @@ def notify_telegram(bot_token, chat_id, message, service_name=None):
         return True
             
     except Exception as e:
-        logging.getLogger("NOTIFY").warning(human_error_message(e, "Telegram-Notification"))
+        # The bot token is part of the URL and would otherwise leak into logs
+        safe_error = str(e).replace(str(bot_token), "***") if bot_token else str(e)
+        logging.getLogger("NOTIFY").warning(human_error_message(safe_error, "Telegram-Notification"))
         try:
             from update_dyndns import log
-            log(f"Telegram notification failed: {str(e)}", "DEBUG", "NOTIFY")
+            log(f"Telegram notification failed: {safe_error}", "DEBUG", "NOTIFY")
         except ImportError:
             pass
         return False
