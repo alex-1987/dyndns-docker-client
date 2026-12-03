@@ -21,6 +21,12 @@ try:
 except ImportError:
     fcntl = None  # Windows doesn't have fcntl
 
+# When started as a script this module is "__main__". notify.py does
+# "from update_dyndns import log", which would otherwise import (and execute)
+# this file a second time as a separate module with its own state.
+if __name__ == "__main__":
+    sys.modules.setdefault("update_dyndns", sys.modules[__name__])
+
 print("DYNDNS CLIENT STARTUP")
 
 class DynDNSState:
@@ -664,6 +670,9 @@ def update_dyndns2(provider, ip, ip6=None):
         if not hostname_param:
             log(f"No hostname/domain/host specified in provider {provider.get('name')}", "ERROR", section="DYNDNS2")
             return None
+
+        if _is_duckdns(url):
+            return _update_duckdns(provider, url, hostname_param, ip, ip6)
             
         # Set basic parameters
         params["hostname"] = hostname_param
@@ -700,7 +709,7 @@ def update_dyndns2(provider, ip, ip6=None):
         
         # Log the response for debugging
         provider_name = provider.get("name", "unknown")
-        log(f"[{provider_name}] response: {response_text}", "INFO", section="DYNDNS2")
+        log(f"[{provider_name}] response (HTTP {response.status_code}): {response_text}", "INFO", section="DYNDNS2")
         
         # Check for success or no change
         if "good" in response_text or "updated" in response_text or "update succeed" in response_text or "success" in response_text:
@@ -709,12 +718,69 @@ def update_dyndns2(provider, ip, ip6=None):
             log(f"[{provider_name}] No update needed (nochg).", "TRACE", section="DYNDNS2")
             return "nochg"
         else:
-            log(f"[{provider_name}] update failed: {response_text}", "ERROR", section="DYNDNS2")
+            hint = DYNDNS2_ERROR_HINTS.get(response_text.split()[0] if response_text else "", "")
+            log(f"[{provider_name}] update failed (HTTP {response.status_code}, hostname={hostname_param}, "
+                f"auth={auth_method}): {response_text or '<empty response>'}{' - ' + hint if hint else ''}",
+                "ERROR", section="DYNDNS2")
             return None
             
     except Exception as e:
-        log(f"Error in DynDNS2 update: {_redact(e, _provider_secrets(provider))}", "ERROR", section="DYNDNS2")
+        log(f"[{provider.get('name', 'unknown')}] Error in DynDNS2 update: {_redact(e, _provider_secrets(provider))}", "ERROR", section="DYNDNS2")
         return None
+
+# Standard dyndns2 return codes -> human readable explanation for the log
+DYNDNS2_ERROR_HINTS = {
+    "badauth": "username/password or token rejected",
+    "nohost": "hostname does not exist in this account",
+    "notfqdn": "hostname is not a fully qualified domain name",
+    "!donator": "feature requires a paid account",
+    "abuse": "hostname blocked for abuse",
+    "badagent": "user agent rejected by provider",
+    "dnserr": "DNS error on provider side, retry later",
+    "911": "provider-side problem, retry later",
+    "numhost": "too many hosts in one request",
+}
+
+def _is_duckdns(url):
+    return "duckdns.org" in (url or "").lower()
+
+def _update_duckdns(provider, url, domain, ip, ip6=None):
+    """
+    DuckDNS does NOT speak dyndns2: it expects 'domains', 'token', 'ip', 'ipv6'
+    and answers 'OK' / 'KO'. With verbose=true the answer also says UPDATED/NOCHANGE.
+    Returns "updated", "nochg", or None on error.
+    """
+    provider_name = provider.get("name", "unknown")
+    # DuckDNS wants only the subdomain part ("myhost", not "myhost.duckdns.org")
+    domains = ",".join(
+        d.strip()[:-len(".duckdns.org")] if d.strip().lower().endswith(".duckdns.org") else d.strip()
+        for d in str(domain).split(",") if d.strip()
+    )
+    params = {"domains": domains, "token": provider.get("token", ""), "verbose": "true"}
+    if ip:
+        params["ip"] = ip
+    if ip6:
+        params["ipv6"] = ip6
+
+    response = requests.get(url, params=params, timeout=HTTP_TIMEOUT)
+    lines = response.text.strip().splitlines()
+    status = lines[0].strip() if lines else ""
+    log(f"[{provider_name}] DuckDNS response (HTTP {response.status_code}): {' | '.join(lines) or '<empty>'}",
+        "INFO", section="DUCKDNS")
+
+    if status == "OK":
+        if len(lines) >= 4 and lines[3].strip() == "NOCHANGE":
+            log(f"[{provider_name}] No update needed (nochg).", "TRACE", section="DUCKDNS")
+            return "nochg"
+        return "updated"
+
+    reasons = []
+    if not provider.get("token"):
+        reasons.append("no 'token' configured")
+    reasons.append(f"check that token is correct and domain '{domains}' belongs to this DuckDNS account")
+    log(f"[{provider_name}] DuckDNS update failed (HTTP {response.status_code}): {status or '<empty response>'} - "
+        f"{'; '.join(reasons)}", "ERROR", section="DUCKDNS")
+    return None
 
 def validate_config(config):
     """
