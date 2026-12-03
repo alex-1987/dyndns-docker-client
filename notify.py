@@ -29,6 +29,13 @@ def _cooldown_file(service):
     import tempfile
     return os.path.join(tempfile.gettempdir(), f"notify_cooldown_{service}.txt")
 
+DEFAULT_ERROR_COOLDOWN_MINUTES = 30
+
+def _error_cooldown_key(service, provider_name):
+    """Cooldown key for repeated ERROR notifications of one provider on one service."""
+    safe = "".join(c if c.isalnum() or c in "-_." else "_" for c in str(provider_name or "global"))
+    return f"{service}_error_{safe}"
+
 def _can_send_notification(service, cooldown_minutes):
     """
     Checks if a notification can be sent for the given service,
@@ -312,11 +319,17 @@ def reset_all_cooldowns():
     Deletes all cooldown files for all notification services.
     Used to reset cooldowns on container start if configured.
     """
+    import glob
     for service in ["ntfy", "discord", "slack", "webhook", "telegram", "email"]:
         try:
             os.remove(_cooldown_file(service))
         except FileNotFoundError:
             pass
+        for path in glob.glob(_cooldown_file(f"{service}_error_*")):
+            try:
+                os.remove(path)
+            except FileNotFoundError:
+                pass
 
 def send_notifications(config, level, message, subject=None, service_name=None):
     """
@@ -362,12 +375,15 @@ def send_notifications(config, level, message, subject=None, service_name=None):
     }
     
     # Process each service using unified logic
-    for service_name, send_func in services.items():
-        _process_service_notification(config, service_name, level, send_func, log)
+    # Loop variable must not be called service_name: the lambdas above read
+    # service_name when they run, and would then get "discord" etc. instead
+    # of the provider name.
+    for notify_service, send_func in services.items():
+        _process_service_notification(config, notify_service, level, send_func, log, provider_name=service_name)
     
     log(f"=== NOTIFICATION DEBUG END (processing completed for level '{level}') ===", "DEBUG", "NOTIFY")
 
-def _process_service_notification(config, service_name, level, send_func, log_func):
+def _process_service_notification(config, service_name, level, send_func, log_func, provider_name=None):
     """
     Process notification for a single service - eliminiert 90% Code-Duplikation.
     Einheitliche Logik für alle 6 Services.
@@ -401,6 +417,18 @@ def _process_service_notification(config, service_name, level, send_func, log_fu
     if enabled and level_match:
         cooldown = cfg.get("cooldown", 0)
         can_send = _can_send_notification(service_name, cooldown)
+
+        # Repeated errors of the same provider are only sent once per error_cooldown
+        # (default 30 min), so a provider that keeps failing does not spam every run.
+        error_key = None
+        if level == "ERROR":
+            error_cooldown = cfg.get("error_cooldown", DEFAULT_ERROR_COOLDOWN_MINUTES)
+            error_key = _error_cooldown_key(service_name, provider_name)
+            if can_send and not _can_send_notification(error_key, error_cooldown):
+                debug_service_check(service_name, cfg, level, enabled, level_match, False)
+                log_notify(service_name, False,
+                           f"same error for '{provider_name}' already sent within error_cooldown ({error_cooldown} min)")
+                return
         debug_service_check(service_name, cfg, level, enabled, level_match, can_send)
         
         if can_send:
@@ -410,6 +438,8 @@ def _process_service_notification(config, service_name, level, send_func, log_fu
                     log_notify(service_name, False, "send failed")
                 else:
                     _update_last_notification_time(service_name)
+                    if error_key:
+                        _update_last_notification_time(error_key)
                     log_notify(service_name, True)
             except Exception as e:
                 log_func(f"Failed to send {service_name} notification: {e}", "ERROR", "NOTIFY")

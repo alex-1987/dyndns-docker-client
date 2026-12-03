@@ -133,6 +133,7 @@ notify:
     webhook_url: "https://discord.com/api/webhooks/..."
     notify_on: ["ERROR", "CRITICAL", "UPDATE"]
     cooldown: 0  # No cooldown for Discord
+    error_cooldown: 30  # Same provider error at most every 30 min (default 30, 0 = every error)
 
   # Slack
   slack:

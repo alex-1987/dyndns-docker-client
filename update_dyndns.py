@@ -1459,6 +1459,10 @@ def main():
         resilient_mode = False
         state.resilient_mode = False
     
+    # Must exist in every path: the timer loop reads it even when the
+    # initial run is skipped (skip_update_on_startup).
+    failed_providers = []
+
     # --- PATCH: skip_update_on_startup ---
     skip_on_startup = config.get("skip_update_on_startup", False)
     last_ip = load_last_ip("v4")

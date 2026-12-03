@@ -234,6 +234,11 @@ Du kannst für **jeden Notification-Dienst** einen eigenen Cooldown (in Minuten)
 Nach einer Benachrichtigung wartet der jeweilige Dienst die angegebene Zeit, bevor wieder eine Nachricht gesendet wird.  
 Ist kein Wert gesetzt oder `0`, gibt es **keinen Cooldown** für diesen Dienst.
 
+**Wiederholte Fehler:** Unabhängig von `cooldown` wird ein Fehler desselben Providers pro Dienst
+höchstens alle `error_cooldown` Minuten gesendet (Standard: **30**). So schickt ein Provider, der
+dauerhaft fehlschlägt, nicht bei jedem Durchlauf eine Nachricht. Fehler anderer Provider und
+Update-Benachrichtigungen sind davon nicht betroffen. Mit `error_cooldown: 0` kommt jeder Fehler an.
+
 ```yaml
 # Globale Benachrichtigungskonfiguration (wird von allen Providern verwendet, außer überschrieben)
 notify:
